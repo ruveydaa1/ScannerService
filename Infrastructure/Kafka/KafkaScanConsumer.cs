@@ -17,6 +17,7 @@ public class KafkaScanConsumer : BackgroundService
     private readonly IGitleaksClient _gitleaksClient;
     private readonly ISonarQubeClient _sonarQubeClient;
     private readonly IScanResultSender _scanResultSender;
+    private readonly ISbomResultSender _sbomResultSender;
     private readonly KafkaScanProgressProducer _progressProducer;
     private readonly ILogger<KafkaScanConsumer> _logger;
 
@@ -27,6 +28,7 @@ public class KafkaScanConsumer : BackgroundService
         IGitleaksClient gitleaksClient,
         ISonarQubeClient sonarQubeClient,
         IScanResultSender scanResultSender,
+        ISbomResultSender sbomResultSender,
         KafkaScanProgressProducer progressProducer,
         ILogger<KafkaScanConsumer> logger)
     {
@@ -36,6 +38,7 @@ public class KafkaScanConsumer : BackgroundService
         _gitleaksClient = gitleaksClient;
         _sonarQubeClient = sonarQubeClient;
         _scanResultSender = scanResultSender;
+        _sbomResultSender = sbomResultSender;
         _progressProducer = progressProducer;
         _logger = logger;
     }
@@ -202,6 +205,15 @@ public class KafkaScanConsumer : BackgroundService
                         scanResult,
                         stoppingToken);
 
+                    if (scanner.Equals(
+                            "Trivy",
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        await GenerateAndSendSbomAsync(
+                            scanRequest,
+                            stoppingToken);
+                    }
+
                     _logger.LogInformation(
                         "Scan result sent to UserManagement. AssetId: {AssetId}, ScanRunId: {ScanRunId}, Scanner: {Scanner}, Success: {Success}",
                         scanResult.AssetId,
@@ -255,6 +267,58 @@ public class KafkaScanConsumer : BackgroundService
 
             _logger.LogInformation(
                 "Kafka scan consumer stopped.");
+        }
+    }
+
+    private async Task GenerateAndSendSbomAsync(
+    ScanRequest scanRequest,
+    CancellationToken cancellationToken)
+    {
+        try
+        {
+            var sbomRequest = new SbomRequest
+            {
+                AssetId = scanRequest.AssetId,
+                ScanRunId = scanRequest.ScanRunId,
+                Source = scanRequest.Source
+            };
+
+            var sbomResult = await _trivyClient.GenerateSbomAsync(
+                sbomRequest,
+                cancellationToken);
+
+            if (!sbomResult.Success)
+            {
+                _logger.LogWarning(
+                    "SBOM generation failed. AssetId: {AssetId}, ScanRunId: {ScanRunId}, Error: {Error}",
+                    scanRequest.AssetId,
+                    scanRequest.ScanRunId,
+                    sbomResult.Error);
+
+                return;
+            }
+
+            await _sbomResultSender.SendAsync(
+                sbomResult,
+                cancellationToken);
+
+            _logger.LogInformation(
+                "SBOM generated and sent successfully. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                sbomResult.AssetId,
+                sbomResult.ScanRunId);
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "SBOM generation or transmission failed. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                scanRequest.AssetId,
+                scanRequest.ScanRunId);
         }
     }
 }

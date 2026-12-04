@@ -48,10 +48,19 @@ builder.Services.AddHttpClient<IScanResultSender, ScanResultSender>(client =>
     client.Timeout = TimeSpan.FromMinutes(10);
 });
 
+// SBOM result sender HttpClient
+builder.Services.AddHttpClient<ISbomResultSender, SbomResultSender>(client =>
+{
+    client.BaseAddress = new Uri("http://localhost:5245");
+    client.Timeout = TimeSpan.FromMinutes(10);
+});
+
 builder.Services.AddSingleton<KafkaScanProgressProducer>();
 
 // Kafka consumer
 builder.Services.AddHostedService<KafkaScanConsumer>();
+
+builder.Services.AddHostedService<KafkaSbomConsumer>();
 
 var app = builder.Build();
 

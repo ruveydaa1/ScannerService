@@ -19,6 +19,7 @@ public class SemgrepClient : ISemgrepClient
 
     public async Task<ScanResult> ScanAsync(
         ScanRequest request,
+        string endpoint,
         CancellationToken cancellationToken = default)
     {
         var apiKey =
@@ -26,41 +27,49 @@ public class SemgrepClient : ISemgrepClient
 
         if (string.IsNullOrWhiteSpace(apiKey))
         {
-            return new ScanResult
-            {
-                AssetId = request.AssetId,
-                ScanRunId = request.ScanRunId,
-                Success = false,
-                Scanner = "Semgrep",
-                Source = request.Source,
-                Error = "SemgrepService API key is not configured."
-            };
+            return CreateFailedResult(
+                request,
+                "SemgrepService API key is not configured.");
         }
 
-        _httpClient.DefaultRequestHeaders.Remove(
-            "X-Internal-Api-Key");
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return CreateFailedResult(
+                request,
+                "No Semgrep instance is assigned to this organization.");
+        }
 
-        _httpClient.DefaultRequestHeaders.Add(
-            "X-Internal-Api-Key",
-            apiKey);
+        if (!endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            endpoint = $"http://{endpoint}";
+        }
 
-        var response = await _httpClient.PostAsJsonAsync(
-            "/api/semgrep/scan",
-            request,
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var baseUri) ||
+            (baseUri.Scheme != Uri.UriSchemeHttp &&
+             baseUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return CreateFailedResult(
+                request,
+                "The assigned Semgrep instance endpoint is invalid.");
+        }
+
+        using var httpRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(baseUri.ToString().TrimEnd('/') + "/api/semgrep/scan"));
+
+        httpRequest.Headers.Add("X-Internal-Api-Key", apiKey);
+        httpRequest.Content = JsonContent.Create(request);
+
+        using var response = await _httpClient.SendAsync(
+            httpRequest,
             cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
-            return new ScanResult
-            {
-                AssetId = request.AssetId,
-                ScanRunId = request.ScanRunId,
-                Success = false,
-                Scanner = "Semgrep",
-                Source = request.Source,
-                Error =
-                    $"SemgrepService returned an error. HTTP Status: {(int)response.StatusCode}"
-            };
+            return CreateFailedResult(
+                request,
+                $"SemgrepService returned an error. HTTP Status: {(int)response.StatusCode}");
         }
 
         var result =
@@ -69,18 +78,26 @@ public class SemgrepClient : ISemgrepClient
 
         if (result == null)
         {
-            return new ScanResult
-            {
-                AssetId = request.AssetId,
-                ScanRunId = request.ScanRunId,
-                Success = false,
-                Scanner = "Semgrep",
-                Source = request.Source,
-                Error =
-                    "SemgrepService returned an empty or invalid result."
-            };
+            return CreateFailedResult(
+                request,
+                "SemgrepService returned an empty or invalid result.");
         }
 
         return result;
+    }
+
+    private static ScanResult CreateFailedResult(
+        ScanRequest request,
+        string error)
+    {
+        return new ScanResult
+        {
+            AssetId = request.AssetId,
+            ScanRunId = request.ScanRunId,
+            Success = false,
+            Scanner = "Semgrep",
+            Source = request.Source,
+            Error = error
+        };
     }
 }

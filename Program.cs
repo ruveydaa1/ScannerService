@@ -16,7 +16,6 @@ builder.Services.AddControllers();
 // Semgrep HttpClient
 builder.Services.AddHttpClient<ISemgrepClient, SemgrepClient>(client =>
 {
-    client.BaseAddress = new Uri("http://localhost:5278");
     client.Timeout = TimeSpan.FromMinutes(10);
 });
 
@@ -39,6 +38,13 @@ builder.Services.AddHttpClient<ISonarQubeClient, SonarQubeClient>(client =>
 {
     client.BaseAddress = new Uri("http://localhost:5264");
     client.Timeout = TimeSpan.FromMinutes(15);
+});
+
+builder.Services.AddHttpClient<
+    IOrganizationStatusClient,
+    OrganizationStatusClient>(client =>
+{
+    client.BaseAddress = new Uri("http://localhost:5245/");
 });
 
 // Scan result sender HttpClient

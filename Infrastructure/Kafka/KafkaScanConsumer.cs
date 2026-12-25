@@ -18,6 +18,7 @@ public class KafkaScanConsumer : BackgroundService
     private readonly ISonarQubeClient _sonarQubeClient;
     private readonly IScanResultSender _scanResultSender;
     private readonly ISbomResultSender _sbomResultSender;
+    private readonly IOrganizationStatusClient _organizationStatusClient;
     private readonly KafkaScanProgressProducer _progressProducer;
     private readonly ILogger<KafkaScanConsumer> _logger;
 
@@ -29,6 +30,7 @@ public class KafkaScanConsumer : BackgroundService
         ISonarQubeClient sonarQubeClient,
         IScanResultSender scanResultSender,
         ISbomResultSender sbomResultSender,
+        IOrganizationStatusClient organizationStatusClient,
         KafkaScanProgressProducer progressProducer,
         ILogger<KafkaScanConsumer> logger)
     {
@@ -39,6 +41,7 @@ public class KafkaScanConsumer : BackgroundService
         _sonarQubeClient = sonarQubeClient;
         _scanResultSender = scanResultSender;
         _sbomResultSender = sbomResultSender;
+        _organizationStatusClient = organizationStatusClient;
         _progressProducer = progressProducer;
         _logger = logger;
     }
@@ -47,16 +50,13 @@ public class KafkaScanConsumer : BackgroundService
         CancellationToken stoppingToken)
     {
         var bootstrapServers =
-            _configuration["Kafka:BootstrapServers"]
-            ?? "localhost:9092";
+            _configuration["Kafka:BootstrapServers"] ?? "localhost:9092";
 
         var topic =
-            _configuration["Kafka:ScanTopic"]
-            ?? "asset-scan";
+            _configuration["Kafka:ScanTopic"] ?? "asset-scan";
 
         var groupId =
-            _configuration["Kafka:ConsumerGroup"]
-            ?? "scanner-service-workers";
+            _configuration["Kafka:ConsumerGroup"] ?? "scanner-service-workers";
 
         var config = new ConsumerConfig
         {
@@ -67,8 +67,7 @@ public class KafkaScanConsumer : BackgroundService
         };
 
         using var consumer =
-            new ConsumerBuilder<Ignore, string>(config)
-                .Build();
+            new ConsumerBuilder<Ignore, string>(config).Build();
 
         consumer.Subscribe(topic);
 
@@ -82,8 +81,7 @@ public class KafkaScanConsumer : BackgroundService
             {
                 try
                 {
-                    var result =
-                        consumer.Consume(stoppingToken);
+                    var result = consumer.Consume(stoppingToken);
 
                     if (string.IsNullOrWhiteSpace(result.Message.Value))
                         continue;
@@ -106,6 +104,29 @@ public class KafkaScanConsumer : BackgroundService
                         scanRequest.AssetId,
                         scanRequest.ScanRunId,
                         scanner);
+
+                    // Retrieve organization and scanner assignment information.
+                    var organizationInfo =
+                        await _organizationStatusClient.GetOrganizationScannerInfoAsync(
+                            scanRequest.AssetId,
+                            stoppingToken);
+
+                    if (organizationInfo == null ||
+                        !organizationInfo.IsOrganizationActive)
+                    {
+                        _logger.LogWarning(
+                            "Scan blocked because the organization is inactive or its status could not be verified. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                            scanRequest.AssetId,
+                            scanRequest.ScanRunId);
+
+                        await SendBlockedProgressAsync(
+                            scanRequest,
+                            scanner,
+                            "Scan blocked: organization is inactive or unavailable.",
+                            stoppingToken);
+
+                        continue;
+                    }
 
                     await _progressProducer.SendProgressAsync(
                         new ScanProgress
@@ -135,8 +156,32 @@ public class KafkaScanConsumer : BackgroundService
                                 "Semgrep",
                                 StringComparison.OrdinalIgnoreCase))
                         {
+                            if (!organizationInfo.IsSemgrepActive ||
+                                !organizationInfo.SemgrepInstanceId.HasValue ||
+                                string.IsNullOrWhiteSpace(organizationInfo.SemgrepEndpoint))
+                            {
+                                const string errorMessage =
+                                    "Scan blocked: no active Semgrep instance is assigned to this organization.";
+
+                                _logger.LogWarning(
+                                    "{Message} OrganizationId: {OrganizationId}, AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                                    errorMessage,
+                                    organizationInfo.OrganizationId,
+                                    scanRequest.AssetId,
+                                    scanRequest.ScanRunId);
+
+                                await SendBlockedProgressAsync(
+                                    scanRequest,
+                                    scanner,
+                                    errorMessage,
+                                    stoppingToken);
+
+                                continue;
+                            }
+
                             scanResult = await _semgrepClient.ScanAsync(
                                 scanRequest,
+                                organizationInfo.SemgrepEndpoint,
                                 stoppingToken);
                         }
                         else if (scanner.Equals(
@@ -199,6 +244,29 @@ public class KafkaScanConsumer : BackgroundService
                             Success = false,
                             Error = $"Could not reach the {scanner} service: {ex.Message}"
                         };
+                    }
+
+                    // Check again in case the organization was deactivated
+                    // while the scan was running.
+                    var isOrganizationActive =
+                            await _organizationStatusClient.IsOrganizationActiveAsync(
+                                scanRequest.AssetId,
+                                stoppingToken);
+
+                    if (!isOrganizationActive)
+                    {
+                        _logger.LogWarning(
+                            "Scan result was not sent because the organization became inactive or unavailable. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                            scanRequest.AssetId,
+                            scanRequest.ScanRunId);
+
+                        await SendBlockedProgressAsync(
+                            scanRequest,
+                            scanner,
+                            "Scan result blocked: organization is inactive or unavailable.",
+                            stoppingToken);
+
+                        continue;
                     }
 
                     await _scanResultSender.SendAsync(
@@ -270,12 +338,70 @@ public class KafkaScanConsumer : BackgroundService
         }
     }
 
+    private async Task SendBlockedProgressAsync(
+     ScanRequest scanRequest,
+     string scanner,
+     string message,
+     CancellationToken cancellationToken)
+    {
+        // Başarısız tarama sonucunu API'ye gönder.
+        // Böylece ScanRun veritabanında Failed olarak güncellenir.
+        await _scanResultSender.SendAsync(
+            new ScanResult
+            {
+                AssetId = scanRequest.AssetId,
+                ScanRunId = scanRequest.ScanRunId,
+                Scanner = scanner,
+                Source = scanRequest.Source,
+                Success = false,
+                Error = message,
+                Findings = []
+            },
+            cancellationToken);
+
+        // Arayüze başarısız ilerleme bilgisini gönder.
+        await _progressProducer.SendProgressAsync(
+            new ScanProgress
+            {
+                AssetId = scanRequest.AssetId,
+                ScanRunId = scanRequest.ScanRunId,
+                Status = "Failed",
+                Message = message,
+                Timestamp = DateTime.UtcNow
+            });
+
+        await _progressProducer.SendProgressAsync(
+            new ScanProgress
+            {
+                AssetId = scanRequest.AssetId,
+                ScanRunId = scanRequest.ScanRunId,
+                Status = "Finished",
+                Message = $"{scanner} scan was not completed.",
+                Timestamp = DateTime.UtcNow
+            });
+    }
+
     private async Task GenerateAndSendSbomAsync(
-    ScanRequest scanRequest,
-    CancellationToken cancellationToken)
+        ScanRequest scanRequest,
+        CancellationToken cancellationToken)
     {
         try
         {
+            var isOrganizationActive =
+                await _organizationStatusClient.IsOrganizationActiveAsync(
+                    scanRequest.AssetId,
+                    cancellationToken);
+
+            if (!isOrganizationActive)
+            {
+                _logger.LogWarning(
+                    "Automatic SBOM generation blocked because the organization is inactive or unavailable. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                    scanRequest.AssetId,
+                    scanRequest.ScanRunId);
+
+                return;
+            }
+
             var sbomRequest = new SbomRequest
             {
                 AssetId = scanRequest.AssetId,
@@ -294,6 +420,22 @@ public class KafkaScanConsumer : BackgroundService
                     scanRequest.AssetId,
                     scanRequest.ScanRunId,
                     sbomResult.Error);
+
+                return;
+            }
+
+            // Check once more before sending the generated SBOM.
+            isOrganizationActive =
+                await _organizationStatusClient.IsOrganizationActiveAsync(
+                    scanRequest.AssetId,
+                    cancellationToken);
+
+            if (!isOrganizationActive)
+            {
+                _logger.LogWarning(
+                    "Generated SBOM was not sent because the organization became inactive or unavailable. AssetId: {AssetId}, ScanRunId: {ScanRunId}",
+                    scanRequest.AssetId,
+                    scanRequest.ScanRunId);
 
                 return;
             }

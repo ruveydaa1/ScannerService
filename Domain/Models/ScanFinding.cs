@@ -34,6 +34,7 @@ public class ScanFinding
     public string Category { get; set; } = string.Empty;
 
     public string Severity { get; set; } = string.Empty;
+    public decimal? CvssScore { get; set; }
 
     // Etkilenen paket bilgileri
     public string PackageName { get; set; } = string.Empty;

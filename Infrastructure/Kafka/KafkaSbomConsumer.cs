@@ -14,17 +14,20 @@ public class KafkaSbomConsumer : BackgroundService
     private readonly IConfiguration _configuration;
     private readonly ITrivyClient _trivyClient;
     private readonly ISbomResultSender _sbomResultSender;
+    private readonly IOrganizationStatusClient _organizationStatusClient;
     private readonly ILogger<KafkaSbomConsumer> _logger;
 
     public KafkaSbomConsumer(
         IConfiguration configuration,
         ITrivyClient trivyClient,
         ISbomResultSender sbomResultSender,
+        IOrganizationStatusClient organizationStatusClient,
         ILogger<KafkaSbomConsumer> logger)
     {
         _configuration = configuration;
         _trivyClient = trivyClient;
         _sbomResultSender = sbomResultSender;
+        _organizationStatusClient = organizationStatusClient;
         _logger = logger;
     }
 
@@ -32,16 +35,13 @@ public class KafkaSbomConsumer : BackgroundService
         CancellationToken stoppingToken)
     {
         var bootstrapServers =
-            _configuration["Kafka:BootstrapServers"]
-            ?? "localhost:9092";
+            _configuration["Kafka:BootstrapServers"] ?? "localhost:9092";
 
         var topic =
-            _configuration["Kafka:SbomGenerationTopic"]
-            ?? "asset-sbom-generation";
+            _configuration["Kafka:SbomGenerationTopic"] ?? "asset-sbom-generation";
 
         var groupId =
-            _configuration["Kafka:SbomConsumerGroup"]
-            ?? "scanner-service-sbom-workers";
+            _configuration["Kafka:SbomConsumerGroup"] ?? "scanner-service-sbom-workers";
 
         var config = new ConsumerConfig
         {
@@ -87,6 +87,21 @@ public class KafkaSbomConsumer : BackgroundService
                         "Independent SBOM request received. AssetId: {AssetId}",
                         request.AssetId);
 
+                    // Check organization status before generating the SBOM.
+                    var isOrganizationActive =
+                        await _organizationStatusClient.IsOrganizationActiveAsync(
+                            request.AssetId,
+                            stoppingToken);
+
+                    if (!isOrganizationActive)
+                    {
+                        _logger.LogWarning(
+                            "Independent SBOM generation blocked because the organization is inactive or unavailable. AssetId: {AssetId}",
+                            request.AssetId);
+
+                        continue;
+                    }
+
                     var sbomResult =
                         await _trivyClient.GenerateSbomAsync(
                             request,
@@ -98,6 +113,21 @@ public class KafkaSbomConsumer : BackgroundService
                             "Independent SBOM generation failed. AssetId: {AssetId}, Error: {Error}",
                             request.AssetId,
                             sbomResult.Error);
+
+                        continue;
+                    }
+
+                    // Check again before sending the generated SBOM.
+                    isOrganizationActive =
+                        await _organizationStatusClient.IsOrganizationActiveAsync(
+                            request.AssetId,
+                            stoppingToken);
+
+                    if (!isOrganizationActive)
+                    {
+                        _logger.LogWarning(
+                            "Generated SBOM was not sent because the organization became inactive or unavailable. AssetId: {AssetId}",
+                            request.AssetId);
 
                         continue;
                     }
